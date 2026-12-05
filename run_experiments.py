@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 from src.agents import CommitAnalyzerAgents, DEFAULT_MODEL, verify_defense_questions
 from src.extractor import fetch_commits, load_config, parse_github_url
 from src.models import CleanedCommit, CommitEvaluation, DefenseQuestionSet
-from src.preprocessor import preprocess_commits
+from src.preprocessor import parse_filtered_diff_files, preprocess_commits
 from src.report import QUESTION_LEVEL_LABELS, _escape_md_cell
 from src.scorer import (
     DEFAULT_TOP_K_COMMITS,
@@ -25,7 +25,7 @@ from src.scorer import (
 )
 
 # Thay thế bằng URL GitHub repository thực nghiệm của bạn hoặc truyền qua --url
-DEFAULT_REPO_URL = "<LINK_REPO_CUA_BAN>"
+DEFAULT_REPO_URL = "https://github.com/Luclvan/onlinecourse.git"
 DEFAULT_EVIDENCE_PATH = Path("outputs/CHAPTER4_EVIDENCE.md")
 TN02_COMMIT_COUNT = 10
 TN02_REPEAT_RUNS = 3
@@ -222,7 +222,19 @@ def compute_tn03_metrics(
     """Tính toán bộ chỉ số TN-03: lọc nhiễu, Tool Calling và kiểm chứng câu hỏi phản biện."""
     raw_chars = sum(c.raw_char_count for c in cleaned_commits)
     cleaned_chars = sum(c.cleaned_char_count for c in cleaned_commits)
-    noise_reduction_pct = round((1.0 - cleaned_chars / raw_chars) * 100.0, 2) if raw_chars > 0 else 0.0
+    cleaned_patch_chars = sum(
+        len(fc.patch or "")
+        for c in cleaned_commits
+        for fc in parse_filtered_diff_files(c.filtered_diff)
+    )
+    # Fallback nếu filtered_diff không có header === FILE: === (ví dụ dữ liệu test tổng hợp)
+    if cleaned_chars > 0 and cleaned_patch_chars == 0:
+        cleaned_patch_chars = cleaned_chars
+    noise_reduction_pct = (
+        round((1.0 - cleaned_patch_chars / raw_chars) * 100.0, 2)
+        if raw_chars > 0
+        else 0.0
+    )
 
     empty_commits = sum(1 for c in cleaned_commits if c.is_empty_after_filter)
     map_reduce_commits = sum(1 for c in cleaned_commits if c.needs_map_reduce)
@@ -269,6 +281,7 @@ def compute_tn03_metrics(
         "total_commits": len(cleaned_commits),
         "raw_char_count": raw_chars,
         "cleaned_char_count": cleaned_chars,
+        "cleaned_patch_chars": cleaned_patch_chars,
         "noise_reduction_pct": noise_reduction_pct,
         "empty_commits": empty_commits,
         "direct_commits": direct_commits,
@@ -420,7 +433,7 @@ def render_chapter4_evidence(
             "| Hạng mục kiểm thử | Giá trị thực nghiệm |",
             "|---|---|",
             f"| Tổng ký tự diff trước lọc | `{tn03_metrics['raw_char_count']:,}` ký tự |",
-            f"| Tổng ký tự diff sau lọc 3 lớp | `{tn03_metrics['cleaned_char_count']:,}` ký tự |",
+            f"| Tổng ký tự diff sau lọc 3 lớp | `{tn03_metrics['cleaned_patch_chars']:,}` ký tự (gồm tiêu đề tệp: `{tn03_metrics['cleaned_char_count']:,}`) |",
             f"| Tỷ lệ dung lượng rác cắt giảm | **{tn03_metrics['noise_reduction_pct']:.2f}%** |",
             f"| Phân luồng commit (Rỗng 0-token / Trực tiếp / Map-Reduce) | `{tn03_metrics['empty_commits']}` / `{tn03_metrics['direct_commits']}` / `{tn03_metrics['map_reduce_commits']}` |",
             f"| Tổng số lượt Agent 1 gọi Tool `read_file_context` | **{tn03_metrics['total_tool_calls']}** lượt (trên `{tn03_metrics['commits_using_tool_count']}` commit) |",
