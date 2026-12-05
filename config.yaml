@@ -1,0 +1,89 @@
+# Cấu hình hệ thống phân tích commit và sinh câu hỏi phản biện
+
+# Trọng số đánh giá theo loại commit (sử dụng ở tầng tổng hợp điểm)
+W_type:
+  feat: 1.2
+  fix: 1.1
+  refactor: 1.0
+  test: 0.9
+  docs_chore: 0.4
+
+# Ngưỡng tối đa ký tự diff trước khi kích hoạt chiến lược Map-Reduce
+max_diff_chars: 15000
+
+# Số lượng commit tiêu biểu tối đa của mỗi tác giả để sinh câu hỏi phản biện
+top_k_commits: 3
+
+# Danh sách mẫu tệp bị loại bỏ khi làm sạch diff (file lock, build, minified, ảnh/nhị phân)
+blacklist_patterns:
+  # File lock của các trình quản lý gói
+  - "package-lock.json"
+  - "yarn.lock"
+  - "pnpm-lock.yaml"
+  - "pubspec.lock"
+  - "bun.lockb"
+  - "poetry.lock"
+  - "Pipfile.lock"
+  - "uv.lock"
+  - "Cargo.lock"
+  - "composer.lock"
+  - "Gemfile.lock"
+  - "go.sum"
+  # Thư mục và tệp build / phân phối / IDE / cache
+  - "dist/*"
+  - "*/dist/*"
+  - "build/*"
+  - "*/build/*"
+  - "out/*"
+  - "target/*"
+  - ".dart_tool/*"
+  - "*/.dart_tool/*"
+  - ".vscode/*"
+  - "*/.vscode/*"
+  - "node_modules/*"
+  - "*/node_modules/*"
+  - ".next/*"
+  - ".venv/*"
+  - "__pycache__/*"
+  - "*/__pycache__/*"
+  - "*.pyc"
+  - "*.pyo"
+  - "*.min.js"
+  - "*.min.css"
+  - "*.map"
+  - "*.bundle.js"
+  - "*.chunk.js"
+  # Tệp hình ảnh, media, font và nhị phân
+  - "*.png"
+  - "*.jpg"
+  - "*.jpeg"
+  - "*.gif"
+  - "*.svg"
+  - "*.ico"
+  - "*.webp"
+  - "*.bmp"
+  - "*.tiff"
+  - "*.pdf"
+  - "*.mp4"
+  - "*.mp3"
+  - "*.wav"
+  - "*.woff"
+  - "*.woff2"
+  - "*.ttf"
+  - "*.eot"
+  - "*.zip"
+  - "*.tar"
+  - "*.gz"
+  - "*.exe"
+  - "*.dll"
+  - "*.so"
+  - "*.dylib"
+  - ".DS_Store"
+
+# Bảng ánh xạ mẫu để gộp các tên/email/tài khoản trùng của cùng một tác giả
+# Khóa: username GitHub, email hoặc tên hiển thị raw; Giá trị: tên định danh chuẩn hóa
+author_alias_map:
+  "nguyenvana@example.com": "nguyenvana"
+  "Nguyen Van A": "nguyenvana"
+  "tranb.dev@example.com": "tranvanb"
+  "Tran Van B": "tranvanb"
