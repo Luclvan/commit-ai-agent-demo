@@ -536,5 +536,147 @@ class TestScorerReportAndCLI(unittest.TestCase):
             self.assertEqual(data["defense_questions"][0]["author"], "alice")
 
 
+class TestExperimentsRunner(unittest.TestCase):
+    """Kiểm thử các hàm tính toán TN-01, TN-02, TN-03 và xuất CHAPTER4_EVIDENCE.md trong run_experiments.py."""
+
+    def test_tn02_metrics_and_tn03_metrics_and_markdown(self) -> None:
+        import run_experiments
+        from src.scorer import DEFAULT_W_TYPE
+
+        commits = [
+            make_cleaned_commit(
+                sha=f"sha_{i:03d}",
+                author="alice" if i < 6 else "bob",
+                additions=10 + i * 20,
+                deletions=5,
+                valid_files=["src/app.py"],
+                filtered_diff=(
+                    "=== FILE: src/app.py (modified) ===\n"
+                    "@@ -1,2 +1,3 @@\n+def process_data(x):\n+    return x * 2"
+                ),
+            )
+            for i in range(10)
+        ]
+        # Tạo thêm 1 commit rỗng để test lọc nhiễu
+        empty_c = CleanedCommit(
+            sha="sha_empty",
+            author_raw="bob <b@e.com>",
+            author_normalized="bob",
+            date="2026-12-05T10:00:00Z",
+            message="chore: format",
+            parent_count=1,
+            total_additions=100,
+            total_deletions=100,
+            filtered_diff="",
+            valid_files=[],
+            raw_char_count=5000,
+            cleaned_char_count=0,
+            is_empty_after_filter=True,
+            needs_map_reduce=False,
+            skipped_files=["package-lock.json"],
+            truncated_patch_files=[],
+        )
+        all_commits = commits + [empty_c]
+        evals_main = [
+            CommitEvaluation(
+                category="feat",
+                reasoning="Logic rõ ràng.",
+                scores=CommitScores(technical_complexity=3, architectural_impact=3, code_quality=4),
+                key_symbols=["process_data"],
+                tool_calls_used=1 if i == 0 else 0,
+            )
+            for i in range(10)
+        ] + [
+            CommitEvaluation(
+                category="docs_chore",
+                reasoning="Chỉ thay đổi file cấu hình/tự sinh/dấu cách, lọc tự động không gọi AI.",
+                scores=CommitScores(technical_complexity=1, architectural_impact=1, code_quality=1),
+                key_symbols=[],
+                tool_calls_used=0,
+            )
+        ]
+
+        selected_10 = run_experiments.select_tn02_commits(all_commits, evals_main, limit=10)
+        self.assertEqual(len(selected_10), 10)
+        self.assertNotIn("sha_empty", [c.sha for c in selected_10])
+
+        # Mô phỏng 3 lượt chấm lặp: lượt 1 và 2 khớp 100%, lượt 3 hơi lệch 1 commit
+        run1 = evals_main[:10]
+        run2 = evals_main[:10]
+        run3 = list(evals_main[:10])
+        run3[0] = CommitEvaluation(
+            category="fix",
+            reasoning="Khác phân loại.",
+            scores=CommitScores(technical_complexity=4, architectural_impact=3, code_quality=4),
+            key_symbols=["process_data"],
+        )
+
+        tn02 = run_experiments.compute_tn02_metrics(selected_10, [run1, run2, run3], DEFAULT_W_TYPE)
+        self.assertEqual(tn02["num_commits"], 10)
+        self.assertEqual(tn02["num_runs"], 3)
+        self.assertAlmostEqual(tn02["exact_category_agreement_pct"], 90.0, places=2)
+        self.assertGreater(tn02["total_score_sd"], 0.0)
+        self.assertGreater(tn02["mae_around_mean"], 0.0)
+
+        scoring_res = score_and_aggregate(all_commits, evals_main)
+        top_map = {
+            "alice": select_top_commits_for_defense(scoring_res.scored_commits, "alice", top_k=3),
+            "bob": select_top_commits_for_defense(scoring_res.scored_commits, "bob", top_k=3),
+        }
+        qset_alice = DefenseQuestionSet(
+            author="alice",
+            verification_retries=1,
+            defense_questions=[
+                DefenseQuestion(
+                    question_level="Hieu_Logic",
+                    commit_sha="sha_000",
+                    file_reference="src/app.py",
+                    symbol_reference="process_data",
+                    question="Câu 1?",
+                    expected_answer_points=["Ý 1", "Ý 2"],
+                ),
+                DefenseQuestion(
+                    question_level="Ly_Do_Thiet_Ke",
+                    commit_sha="sha_000",
+                    file_reference="src/app.py",
+                    symbol_reference="process_data",
+                    question="Câu 2?",
+                    expected_answer_points=["Ý 1", "Ý 2"],
+                ),
+                DefenseQuestion(
+                    question_level="Tinh_Huong_Loi",
+                    commit_sha="sha_000",
+                    file_reference="src/app.py",
+                    symbol_reference="process_data",
+                    question="Câu 3?",
+                    expected_answer_points=["Ý 1", "Ý 2"],
+                ),
+            ],
+        )
+
+        tn03 = run_experiments.compute_tn03_metrics(all_commits, evals_main, [qset_alice], top_map)
+        self.assertEqual(tn03["total_tool_calls"], 1)
+        self.assertEqual(tn03["total_verification_retries"], 1)
+        self.assertAlmostEqual(tn03["accurate_reference_pct"], 100.0, places=2)
+        self.assertGreater(tn03["noise_reduction_pct"], 50.0)
+
+        md = run_experiments.render_chapter4_evidence(
+            repo_url="https://github.com/org/repo",
+            owner="org",
+            repo="repo",
+            branch="main",
+            model_used="gemini-2.5-flash",
+            scoring_result=scoring_res,
+            tn02_metrics=tn02,
+            tn03_metrics=tn03,
+            defense_sets=[qset_alice],
+            top_commits_map=top_map,
+        )
+        self.assertIn("Bảng 4.3", md)
+        self.assertIn("Bảng 4.4", md)
+        self.assertIn("Bảng 4.5", md)
+        self.assertIn("Hình 4.2", md)
+
+
 if __name__ == "__main__":
     unittest.main()
