@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
 
-from src.models import DefenseQuestionSet
-from src.scorer import OutlierCommit, ScoringResult
+from src.models import DefenseCriteria, DefenseQuestionSet, EvaluationCriteria
+from src.scorer import OutlierCommit, ScoringResult, normalize_score_weights
 
 QUESTION_LEVEL_LABELS: dict[str, str] = {
     "Hieu_Logic": "Mức 1 — Hiểu Logic (Hieu_Logic)",
@@ -47,6 +47,60 @@ def _format_outlier_section(title: str, outlier: Optional[OutlierCommit]) -> lis
     return lines
 
 
+def _format_criteria_summary(meta: dict[str, Any]) -> list[str]:
+    """Định dạng phần tóm tắt tiêu chí tùy chỉnh của giảng viên (nếu có) trong Markdown."""
+    eval_criteria = meta.get("evaluation_criteria")
+    def_criteria = meta.get("defense_criteria")
+    if not eval_criteria and not def_criteria:
+        return []
+
+    lines: list[str] = ["### Tiêu Chí Tùy Chỉnh Đã Áp Dụng"]
+    if isinstance(eval_criteria, dict):
+        allowed = eval_criteria.get("allowed_categories") or []
+        allowed_str = ", ".join(f"`{c}`" for c in allowed) if allowed else "(không có)"
+        norm_weights = normalize_score_weights(eval_criteria.get("score_weights"))
+        weights_str = (
+            f"Tech={norm_weights['technical_complexity']:.2f}, "
+            f"Arch={norm_weights['architectural_impact']:.2f}, "
+            f"Qual={norm_weights['code_quality']:.2f}"
+        )
+        lines.append(f"- **Nhóm commit tính điểm (`allowed_categories`):** {allowed_str}")
+        lines.append(f"- **Trọng số thành phần (đã chuẩn hóa):** `{weights_str}`")
+        if eval_criteria.get("w_type"):
+            w_pairs = ", ".join(f"`{k}={v}`" for k, v in eval_criteria["w_type"].items())
+            lines.append(f"- **Trọng số loại commit (`W_type`):** {w_pairs}")
+        custom_rubric = str(eval_criteria.get("custom_rubric") or "").strip()
+        if custom_rubric:
+            lines.append(
+                f"- **Tiêu chí bổ sung (`custom_rubric`):** {_escape_md_cell(custom_rubric, max_len=200)}"
+            )
+
+    if isinstance(def_criteria, dict):
+        q_count = def_criteria.get("questions_per_author", 3)
+        q_levels = def_criteria.get("question_levels") or []
+        levels_str = ", ".join(f"`{lvl}`" for lvl in q_levels) if q_levels else "(mặc định)"
+        target_cats = def_criteria.get("target_categories") or []
+        cats_str = ", ".join(f"`{c}`" for c in target_cats) if target_cats else "(không có)"
+        lines.append(
+            f"- **Câu hỏi phản biện (`questions_per_author`):** `{q_count}` câu/thành viên | "
+            f"**Cấp độ:** {levels_str}"
+        )
+        lines.append(f"- **Nhóm commit đặt câu hỏi (`target_categories`):** {cats_str}")
+        focus_paths = [str(p).strip() for p in (def_criteria.get("focus_paths") or []) if str(p).strip()]
+        if focus_paths:
+            lines.append(
+                f"- **Đường dẫn ưu tiên (`focus_paths`):** {', '.join(f'`{p}`' for p in focus_paths)}"
+            )
+        focus_topic = str(def_criteria.get("focus_topic") or "").strip()
+        if focus_topic:
+            lines.append(
+                f"- **Trọng tâm câu hỏi (`focus_topic`):** {_escape_md_cell(focus_topic, max_len=200)}"
+            )
+
+    lines.append("")
+    return lines
+
+
 def build_report_payload(
     repo_url: str,
     owner: str,
@@ -56,6 +110,8 @@ def build_report_payload(
     scoring_result: ScoringResult,
     defense_question_sets: Sequence[DefenseQuestionSet],
     top_commits_by_author: Optional[dict[str, list[str]]] = None,
+    evaluation_criteria: Optional[EvaluationCriteria] = None,
+    defense_criteria: Optional[DefenseCriteria] = None,
 ) -> dict[str, Any]:
     """Xây dựng cấu trúc JSON chuẩn cho `outputs/report.json`."""
     total_verification_retries = sum(q.verification_retries for q in defense_question_sets)
@@ -69,15 +125,21 @@ def build_report_payload(
         else 0.0
     )
 
+    metadata: dict[str, Any] = {
+        "repo_url": repo_url,
+        "owner": owner,
+        "repo": repo,
+        "branch": branch or "default",
+        "model_used": model_used,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if evaluation_criteria is not None:
+        metadata["evaluation_criteria"] = evaluation_criteria.model_dump()
+    if defense_criteria is not None:
+        metadata["defense_criteria"] = defense_criteria.model_dump()
+
     return {
-        "metadata": {
-            "repo_url": repo_url,
-            "owner": owner,
-            "repo": repo,
-            "branch": branch or "default",
-            "model_used": model_used,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-        },
+        "metadata": metadata,
         "summary": {
             "total_commits": scoring_result.total_commits,
             "empty_after_filter_commits": empty_commits_count,
@@ -114,6 +176,7 @@ def build_report_payload(
                 "evaluation": sc.evaluation.model_dump(),
                 "weight": sc.weight,
                 "commit_score": sc.commit_score,
+                "included_in_scoring": sc.included_in_scoring,
             }
             for sc in scoring_result.scored_commits
         ],
@@ -145,11 +208,18 @@ def render_markdown_report(payload: dict[str, Any]) -> str:
         f"- **Tổng số lượt Agent gọi Tool đọc tệp gốc (`read_file_context`):** `{summary['total_tool_calls']}`",
         f"- **Tổng số vòng Agent tự kiểm tra & sửa lỗi câu hỏi (`verification_retries`):** `{summary['total_verification_retries']}`",
         "",
-        "## 2. Bảng Đối Chiếu Đóng Góp: % Số Commit vs % Tổng LOC vs % Điểm AI",
-        "",
-        "| Thành viên | Số Commit | % Commit | Tổng LOC (+ / -) | % LOC | Điểm AI (`TotalScore`) | % Điểm AI | Chênh lệch (`%AI - %LOC`) | Lượt Tool |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
+
+    lines.extend(_format_criteria_summary(meta))
+
+    lines.extend(
+        [
+            "## 2. Bảng Đối Chiếu Đóng Góp: % Số Commit vs % Tổng LOC vs % Điểm AI",
+            "",
+            "| Thành viên | Số Commit | % Commit | Tổng LOC (+ / -) | % LOC | Điểm AI (`TotalScore`) | % Điểm AI | Chênh lệch (`%AI - %LOC`) | Lượt Tool |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
 
     for item in contributions:
         diff_sign = "+" if item["ai_vs_loc_diff_pct"] > 0 else ""
@@ -225,9 +295,17 @@ def render_markdown_report(payload: dict[str, Any]) -> str:
 
             questions = qset.get("defense_questions") or []
             if not questions:
-                lines.append(
-                    "- *Không có commit thuộc nhóm `feat`/`fix`/`refactor` đạt `technical_complexity >= 3` để sinh câu hỏi.*"
-                )
+                def_criteria = meta.get("defense_criteria")
+                if isinstance(def_criteria, dict):
+                    target_cats = def_criteria.get("target_categories") or []
+                    cats_fmt = ", ".join(f"`{c}`" for c in target_cats) if target_cats else "(không có)"
+                    lines.append(
+                        f"- *Không có commit hợp lệ thuộc nhóm {cats_fmt} để sinh câu hỏi.*"
+                    )
+                else:
+                    lines.append(
+                        "- *Không có commit thuộc nhóm `feat`/`fix`/`refactor` đạt `technical_complexity >= 3` để sinh câu hỏi.*"
+                    )
                 lines.append("")
                 continue
 
@@ -267,10 +345,15 @@ def render_markdown_report(payload: dict[str, Any]) -> str:
             route_label = "Trực tiếp"
 
         msg_first_line = _escape_md_cell(c["message"].splitlines()[0] if c["message"] else "", max_len=65)
+        score_cell = (
+            f"**{c['commit_score']:.2f}**"
+            if c.get("included_in_scoring", True)
+            else f"**{c['commit_score']:.2f}** (Loại)"
+        )
         lines.append(
             f"| `{c['sha'][:7]}` | `{c['author_normalized']}` | `{ev['category']}` | "
             f"`{sc['technical_complexity']}/{sc['architectural_impact']}/{sc['code_quality']}` | "
-            f"**{c['commit_score']:.2f}** | {c['loc']} | {ev['tool_calls_used']} | "
+            f"{score_cell} | {c['loc']} | {ev['tool_calls_used']} | "
             f"{route_label} | {msg_first_line} |"
         )
 
@@ -288,6 +371,8 @@ def export_reports(
     defense_question_sets: Sequence[DefenseQuestionSet],
     top_commits_by_author: Optional[dict[str, list[str]]] = None,
     output_dir: Union[str, Path] = "outputs",
+    evaluation_criteria: Optional[EvaluationCriteria] = None,
+    defense_criteria: Optional[DefenseCriteria] = None,
 ) -> tuple[Path, Path]:
     """Xuất đồng thời `report.json` và `report.md` vào thư mục đầu ra (mặc định `outputs/`)."""
     out_path = Path(output_dir)
@@ -302,6 +387,8 @@ def export_reports(
         scoring_result=scoring_result,
         defense_question_sets=defense_question_sets,
         top_commits_by_author=top_commits_by_author,
+        evaluation_criteria=evaluation_criteria,
+        defense_criteria=defense_criteria,
     )
 
     json_path = out_path / "report.json"

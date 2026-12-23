@@ -11,6 +11,7 @@ from google.genai import errors
 import main as cli_main
 from src.agents import (
     CommitAnalyzerAgents,
+    build_eval_cache_key,
     get_cache_path,
     verify_defense_questions,
 )
@@ -18,13 +19,16 @@ from src.models import (
     CleanedCommit,
     CommitEvaluation,
     CommitScores,
+    DefenseCriteria,
     DefenseQuestion,
     DefenseQuestionSet,
+    EvaluationCriteria,
 )
 from src.report import export_reports
 from src.scorer import (
     compute_commit_score,
     find_outlier_commits,
+    normalize_score_weights,
     score_and_aggregate,
     select_top_commits_for_defense,
 )
@@ -676,6 +680,351 @@ class TestExperimentsRunner(unittest.TestCase):
         self.assertIn("Bảng 4.4", md)
         self.assertIn("Bảng 4.5", md)
         self.assertIn("Hình 4.2", md)
+
+
+class TestCustomCriteriaSupport(unittest.TestCase):
+    """Kiểm thử nâng cấp tùy chỉnh EvaluationCriteria và DefenseCriteria."""
+
+    def test_evaluation_criteria_scoring_weights_and_category_filter(self) -> None:
+        norm = normalize_score_weights(
+            {"technical_complexity": 6.0, "architectural_impact": 3.0, "code_quality": 1.0}
+        )
+        self.assertAlmostEqual(sum(norm.values()), 1.0, places=6)
+        self.assertAlmostEqual(norm["technical_complexity"], 0.6, places=6)
+        self.assertAlmostEqual(norm["architectural_impact"], 0.3, places=6)
+        self.assertAlmostEqual(norm["code_quality"], 0.1, places=6)
+
+        c_feat = make_cleaned_commit(sha="f1", author="alice", additions=30, deletions=10)
+        c_test = make_cleaned_commit(sha="t1", author="bob", additions=20, deletions=5)
+        e_feat = CommitEvaluation(
+            category="feat",
+            reasoning="Logic phức tạp.",
+            scores=CommitScores(technical_complexity=5, architectural_impact=4, code_quality=2),
+            key_symbols=["run_job"],
+        )
+        e_test = CommitEvaluation(
+            category="test",
+            reasoning="Thêm unit test.",
+            scores=CommitScores(technical_complexity=4, architectural_impact=3, code_quality=5),
+            key_symbols=["test_run_job"],
+        )
+
+        # Kiểm tra lọc allowed_categories chỉ giữ "feat" và đổi trọng số 60/30/10 + w_type
+        criteria = EvaluationCriteria(
+            allowed_categories=["feat"],
+            w_type={"feat": 1.5},
+            score_weights={"technical_complexity": 6.0, "architectural_impact": 3.0, "code_quality": 1.0},
+            custom_rubric="Ưu tiên xử lý concurrency.",
+        )
+
+        w_excl, s_excl = compute_commit_score(
+            e_test,
+            w_type_map=criteria.w_type,
+            score_weights=criteria.score_weights,
+            allowed_categories=criteria.allowed_categories,
+        )
+        self.assertEqual(w_excl, 0.0)
+        self.assertEqual(s_excl, 0.0)
+
+        res = score_and_aggregate([c_feat, c_test], [e_feat, e_test], evaluation_criteria=criteria)
+        self.assertTrue(res.scored_commits[0].included_in_scoring)
+        self.assertFalse(res.scored_commits[1].included_in_scoring)
+        # 1.5 * (0.6*5 + 0.3*4 + 0.1*2) = 1.5 * 4.4 = 6.6
+        self.assertAlmostEqual(res.scored_commits[0].commit_score, 6.6, places=4)
+        self.assertEqual(res.scored_commits[1].commit_score, 0.0)
+        self.assertAlmostEqual(res.total_ai_score, 6.6, places=4)
+
+        # Kiểm tra trường hợp allowed_categories rỗng không gây chia cho 0
+        empty_criteria = EvaluationCriteria(allowed_categories=[])
+        zero_res = score_and_aggregate([c_feat], [e_feat], evaluation_criteria=empty_criteria)
+        self.assertEqual(zero_res.total_ai_score, 0.0)
+        self.assertEqual(zero_res.author_contributions[0].ai_score_pct, 0.0)
+        self.assertFalse(zero_res.scored_commits[0].included_in_scoring)
+
+    def test_evaluation_cache_key_and_custom_rubric_prompt(self) -> None:
+        commit = make_cleaned_commit(sha="abc999")
+        self.assertEqual(build_eval_cache_key(commit.sha, "gemini-2.5-flash", None), "abc999")
+        self.assertEqual(
+            build_eval_cache_key(
+                commit.sha,
+                "gemini-2.5-flash",
+                EvaluationCriteria(custom_rubric="   "),
+            ),
+            "abc999",
+        )
+
+        crit_a = EvaluationCriteria(custom_rubric="Kiểm tra bảo mật SQL injection")
+        crit_b = EvaluationCriteria(custom_rubric="Kiểm tra hiệu năng truy vấn")
+        key_a = build_eval_cache_key(commit.sha, "gemini-2.5-flash", crit_a)
+        key_b = build_eval_cache_key(commit.sha, "gemini-2.5-flash", crit_b)
+        key_other_model = build_eval_cache_key(commit.sha, "gemini-3.5-flash", crit_a)
+
+        self.assertRegex(key_a, r"^abc999__[0-9a-f]{8}$")
+        self.assertNotEqual(key_a, key_b)
+        self.assertNotEqual(key_a, key_other_model)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mock_client = MagicMock()
+            ev_default = CommitEvaluation(
+                category="feat",
+                reasoning="Mặc định.",
+                scores=CommitScores(technical_complexity=3, architectural_impact=3, code_quality=3),
+                key_symbols=["process_data"],
+            )
+            ev_rubric = CommitEvaluation(
+                category="feat",
+                reasoning="Theo rubric bảo mật.",
+                scores=CommitScores(technical_complexity=4, architectural_impact=3, code_quality=4),
+                key_symbols=["process_data"],
+            )
+            mock_client.models.generate_content.side_effect = [
+                make_mock_response(parsed=ev_default),
+                make_mock_response(parsed=ev_rubric),
+            ]
+
+            agents = CommitAnalyzerAgents(client=mock_client, cache_dir=tmpdir)
+            # Chạy không rubric -> lưu vào key commit.sha
+            out1 = agents.evaluate_commits([commit], owner="org", repo="repo", use_cache=True)
+            self.assertEqual(out1[0].reasoning, "Mặc định.")
+            # Chạy với custom_rubric -> không dùng nhầm cache cũ, gọi API mới
+            out2 = agents.evaluate_commits(
+                [commit],
+                owner="org",
+                repo="repo",
+                use_cache=True,
+                evaluation_criteria=crit_a,
+            )
+            self.assertEqual(out2[0].reasoning, "Theo rubric bảo mật.")
+            self.assertEqual(mock_client.models.generate_content.call_count, 2)
+
+            # Chạy lại cùng custom_rubric -> đọc từ cache hash mới
+            out3 = agents.evaluate_commits(
+                [commit],
+                owner="org",
+                repo="repo",
+                use_cache=True,
+                evaluation_criteria=crit_a,
+            )
+            self.assertEqual(out3[0].reasoning, "Theo rubric bảo mật.")
+            self.assertEqual(mock_client.models.generate_content.call_count, 2)
+
+            # Kiểm tra prompt ở cả direct và Map chunk đều chứa tiêu chí bổ sung
+            prompt_sent = mock_client.models.generate_content.call_args_list[1].kwargs["contents"][0].parts[0].text
+            self.assertIn("=== TIÊU CHÍ ĐÁNH GIÁ BỔ SUNG CỦA GIẢNG VIÊN ===", prompt_sent)
+            self.assertIn("Kiểm tra bảo mật SQL injection", prompt_sent)
+
+            large_diff = (
+                "=== FILE: src/a.py (modified) ===\n+" + ("a" * 5000)
+                + "\n\n=== FILE: src/b.py (modified) ===\n+" + ("b" * 5000)
+            )
+            mr_commit = make_cleaned_commit(
+                sha="mr_custom",
+                valid_files=["src/a.py", "src/b.py"],
+                filtered_diff=large_diff,
+                needs_map_reduce=True,
+            )
+            mock_client.models.generate_content.side_effect = [
+                make_mock_response(text="Tóm tắt 1"),
+                make_mock_response(text="Tóm tắt 2"),
+                make_mock_response(parsed=ev_rubric),
+            ]
+            agents.evaluate_commit(mr_commit, owner="org", repo="repo", evaluation_criteria=crit_a)
+            map_prompt = mock_client.models.generate_content.call_args_list[2].kwargs["contents"]
+            self.assertIn("=== TIÊU CHÍ ĐÁNH GIÁ BỔ SUNG CỦA GIẢNG VIÊN ===", map_prompt)
+
+    def test_defense_criteria_selection_focus_paths_and_prompt_generation(self) -> None:
+        # Commit 1: điểm cao hơn nhưng không khớp focus_paths
+        c_high = make_cleaned_commit(
+            sha="high_other",
+            author="alice",
+            valid_files=["services/helper.py"],
+            filtered_diff="=== FILE: services/helper.py (modified) ===\n+def calc(): return 1",
+        )
+        e_high = CommitEvaluation(
+            category="feat",
+            reasoning="Logic cao.",
+            scores=CommitScores(technical_complexity=5, architectural_impact=5, code_quality=5),
+            key_symbols=["calc"],
+        )
+
+        # Commit 2: điểm thấp hơn nhưng khớp focus_paths
+        c_ctrl = make_cleaned_commit(
+            sha="ctrl_match",
+            author="alice",
+            valid_files=["app/Http/Controllers/AuthController.php"],
+            filtered_diff=(
+                "=== FILE: app/Http/Controllers/AuthController.php (modified) ===\n"
+                "+public function login($req) { return true; }"
+            ),
+        )
+        e_ctrl = CommitEvaluation(
+            category="feat",
+            reasoning="Controller đăng nhập.",
+            scores=CommitScores(technical_complexity=3, architectural_impact=3, code_quality=3),
+            key_symbols=["login"],
+        )
+
+        # Commit 3: thuộc nhóm test, complexity=2 (dùng để kiểm tra fallback khi >=3 rỗng)
+        c_test = make_cleaned_commit(
+            sha="test_low",
+            author="alice",
+            valid_files=["tests/test_auth.py"],
+            filtered_diff="=== FILE: tests/test_auth.py (modified) ===\n+def test_login(): assert True",
+        )
+        e_test = CommitEvaluation(
+            category="test",
+            reasoning="Kiểm thử đăng nhập.",
+            scores=CommitScores(technical_complexity=2, architectural_impact=2, code_quality=3),
+            key_symbols=["test_login"],
+        )
+
+        scoring_res = score_and_aggregate([c_high, c_ctrl, c_test], [e_high, e_ctrl, e_test])
+
+        # 1. Ưu tiên focus_paths (case-insensitive)
+        crit_focus = DefenseCriteria(
+            question_levels=["Hieu_Logic", "Tinh_Huong_Loi"],
+            questions_per_author=2,
+            target_categories=["feat"],
+            focus_paths=["controllers/", "authcontroller.php"],
+            focus_topic="Kiểm tra luồng xác thực và xử lý token hết hạn",
+        )
+        top_focus = select_top_commits_for_defense(
+            scoring_res.scored_commits,
+            author="alice",
+            top_k=2,
+            defense_criteria=crit_focus,
+        )
+        self.assertEqual([sc.commit.sha for sc in top_focus], ["ctrl_match", "high_other"])
+
+        # 2. Fallback khi không có commit nào khớp focus_paths -> giữ thứ tự điểm giảm dần
+        crit_miss = DefenseCriteria(focus_paths=["nonexistent_dir/"])
+        top_miss = select_top_commits_for_defense(
+            scoring_res.scored_commits,
+            author="alice",
+            top_k=2,
+            defense_criteria=crit_miss,
+        )
+        self.assertEqual([sc.commit.sha for sc in top_miss], ["high_other", "ctrl_match"])
+
+        # 3. Fallback khi target_categories=["test"] không có commit complexity >= 3
+        crit_test_cat = DefenseCriteria(target_categories=["test"])
+        top_test = select_top_commits_for_defense(
+            scoring_res.scored_commits,
+            author="alice",
+            top_k=3,
+            defense_criteria=crit_test_cat,
+        )
+        self.assertEqual([sc.commit.sha for sc in top_test], ["test_low"])
+
+        # 4. Kiểm tra Agent 2 kiểm tra đúng questions_per_author & question_levels + chèn focus section
+        invalid_qset = DefenseQuestionSet(
+            author="alice",
+            defense_questions=[
+                DefenseQuestion(
+                    question_level="Ly_Do_Thiet_Ke",  # sai cấp độ được phép
+                    commit_sha="ctrl_match",
+                    file_reference="app/Http/Controllers/AuthController.php",
+                    symbol_reference="login",
+                    question="Câu hỏi sai cấp độ?",
+                    expected_answer_points=["Ý 1", "Ý 2"],
+                ),
+                DefenseQuestion(
+                    question_level="Hieu_Logic",
+                    commit_sha="ctrl_match",
+                    file_reference="app/Http/Controllers/AuthController.php",
+                    symbol_reference="login",
+                    question="Câu hỏi 2?",
+                    expected_answer_points=["Ý 1", "Ý 2"],
+                ),
+            ],
+        )
+        valid_qset = DefenseQuestionSet(
+            author="alice",
+            defense_questions=[
+                DefenseQuestion(
+                    question_level="Hieu_Logic",
+                    commit_sha="ctrl_match",
+                    file_reference="app/Http/Controllers/AuthController.php",
+                    symbol_reference="login",
+                    question="Hàm login xử lý xác thực thế nào?",
+                    expected_answer_points=["Kiểm tra request", "Trả kết quả xác thực"],
+                ),
+                DefenseQuestion(
+                    question_level="Tinh_Huong_Loi",
+                    commit_sha="ctrl_match",
+                    file_reference="app/Http/Controllers/AuthController.php",
+                    symbol_reference="login",
+                    question="Nếu request thiếu thông tin đăng nhập thì sao?",
+                    expected_answer_points=["Validate đầu vào", "Trả về mã lỗi phù hợp"],
+                ),
+            ],
+        )
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = [
+            make_mock_response(parsed=invalid_qset),
+            make_mock_response(parsed=valid_qset),
+        ]
+        agents = CommitAnalyzerAgents(client=mock_client)
+        final_qset = agents.generate_defense_questions(
+            "alice",
+            top_focus,
+            defense_criteria=crit_focus,
+        )
+        self.assertEqual(final_qset.verification_retries, 1)
+        self.assertEqual(len(final_qset.defense_questions), 2)
+        self.assertEqual(
+            {q.question_level for q in final_qset.defense_questions},
+            {"Hieu_Logic", "Tinh_Huong_Loi"},
+        )
+
+        first_prompt = mock_client.models.generate_content.call_args_list[0].kwargs["contents"][0].parts[0].text
+        self.assertIn("=== YÊU CẦU TRỌNG TÂM CỦA GIẢNG VIÊN ===", first_prompt)
+        self.assertIn("AuthController.php", first_prompt)
+        self.assertIn("Kiểm tra luồng xác thực và xử lý token hết hạn", first_prompt)
+
+        # Kiểm tra trường hợp questions_per_author=1 < len(question_levels)=2 không bắt buộc đủ 2 mức
+        single_qset = DefenseQuestionSet(
+            author="alice",
+            defense_questions=[valid_qset.defense_questions[0]],
+        )
+        issues = agents._check_defense_completeness(
+            single_qset,
+            defense_criteria=DefenseCriteria(
+                question_levels=["Hieu_Logic", "Tinh_Huong_Loi"],
+                questions_per_author=1,
+            ),
+        )
+        self.assertEqual(issues, [])
+
+        # Kiểm tra report.py lưu metadata và hiển thị tiêu chí tùy chỉnh trong report.md
+        eval_crit = EvaluationCriteria(
+            allowed_categories=["feat"],
+            custom_rubric="Ưu tiên bảo mật xác thực",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            json_path, md_path = export_reports(
+                repo_url="https://github.com/org/repo",
+                owner="org",
+                repo="repo",
+                branch="main",
+                model_used="gemini-2.5-flash",
+                scoring_result=scoring_res,
+                defense_question_sets=[final_qset],
+                top_commits_by_author={"alice": [sc.commit.sha for sc in top_focus]},
+                output_dir=tmpdir,
+                evaluation_criteria=eval_crit,
+                defense_criteria=crit_focus,
+            )
+            payload = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertIn("evaluation_criteria", payload["metadata"])
+            self.assertIn("defense_criteria", payload["metadata"])
+            self.assertEqual(payload["metadata"]["defense_criteria"]["questions_per_author"], 2)
+
+            md_text = md_path.read_text(encoding="utf-8")
+            self.assertIn("Tiêu Chí Tùy Chỉnh Đã Áp Dụng", md_text)
+            self.assertIn("Ưu tiên bảo mật xác thực", md_text)
+            self.assertIn("AuthController.php", md_text)
 
 
 if __name__ == "__main__":

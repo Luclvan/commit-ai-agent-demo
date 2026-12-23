@@ -1,5 +1,6 @@
 """Tầng 3 & Tầng 4b (AI Agents): Chấm điểm commit (Tool Calling + Map-Reduce) và sinh câu hỏi phản biện có vòng tự kiểm tra."""
 
+import hashlib
 import json
 import logging
 import os
@@ -16,10 +17,13 @@ from tqdm import tqdm
 
 from src.extractor import get_file_content, parse_github_url
 from src.models import (
+    ALL_QUESTION_LEVELS,
     CleanedCommit,
     CommitEvaluation,
     CommitScores,
+    DefenseCriteria,
     DefenseQuestionSet,
+    EvaluationCriteria,
 )
 from src.preprocessor import parse_filtered_diff_files, split_diff_into_chunks
 
@@ -90,6 +94,84 @@ YÊU CẦU CẤU TRÚC ĐẦU RA:
   - `symbol_reference`: tên một hàm, lớp hoặc ký hiệu THẬT xuất hiện trong đoạn diff của tệp/commit đó.
   - `expected_answer_points`: cung cấp 2 đến 3 ý trả lời cốt lõi rõ ràng bằng tiếng Việt.
 - Tuyệt đối KHÔNG bịa đặt tên tệp, mã commit hay tên hàm không có trong diff."""
+
+QUESTION_LEVEL_DESCRIPTIONS: dict[str, str] = {
+    "Hieu_Logic": "Kiểm tra xem tác giả có hiểu chính xác luồng xử lý, điều kiện rẽ nhánh hoặc thuật toán trong đoạn code đã viết hay không.",
+    "Ly_Do_Thiet_Ke": "Hỏi lý do lựa chọn thiết kế, cấu trúc dữ liệu, phân tách hàm/module hoặc đánh đổi kỹ thuật thay vì phương án khác.",
+    "Tinh_Huong_Loi": "Đặt giả định tình huống lỗi, dữ liệu biên, ngoại lệ hoặc tác động dây chuyền vào chính đoạn code đó.",
+}
+
+
+def build_eval_cache_key(
+    commit_sha: str,
+    model: str,
+    evaluation_criteria: Optional[EvaluationCriteria] = None,
+) -> str:
+    """Tạo khóa cache cho commit; giữ nguyên `commit_sha` khi không có `custom_rubric`."""
+    rubric = (evaluation_criteria.custom_rubric if evaluation_criteria else "").strip()
+    if not rubric:
+        return commit_sha
+    digest = hashlib.sha256(f"{model}:{rubric}".encode("utf-8")).hexdigest()[:8]
+    return f"{commit_sha}__{digest}"
+
+
+def _format_custom_rubric_section(
+    evaluation_criteria: Optional[EvaluationCriteria],
+) -> str:
+    """Định dạng phần tiêu chí đánh giá bổ sung của giảng viên để chèn vào prompt."""
+    rubric = (evaluation_criteria.custom_rubric if evaluation_criteria else "").strip()
+    if not rubric:
+        return ""
+    return (
+        "\n\n=== TIÊU CHÍ ĐÁNH GIÁ BỔ SUNG CỦA GIẢNG VIÊN ===\n"
+        f"{rubric}"
+    )
+
+
+def _resolve_defense_spec(
+    defense_criteria: Optional[DefenseCriteria],
+) -> tuple[int, list[str], list[str], str]:
+    """Trích xuất số câu hỏi, danh sách cấp độ cho phép, focus_paths và focus_topic."""
+    if defense_criteria is None:
+        return 3, list(ALL_QUESTION_LEVELS), [], ""
+
+    raw_levels = defense_criteria.question_levels or list(ALL_QUESTION_LEVELS)
+    allowed_levels = list(dict.fromkeys(raw_levels))
+    focus_paths = [p.strip() for p in defense_criteria.focus_paths if p and p.strip()]
+    focus_topic = defense_criteria.focus_topic.strip()
+    return defense_criteria.questions_per_author, allowed_levels, focus_paths, focus_topic
+
+
+def _build_defense_system_instruction(
+    defense_criteria: Optional[DefenseCriteria],
+) -> str:
+    """Tạo system instruction cho Agent 2 phù hợp với `DefenseCriteria` (nếu có)."""
+    if defense_criteria is None:
+        return DEFENSE_SYSTEM_INSTRUCTION
+
+    questions_per_author, allowed_levels, _, _ = _resolve_defense_spec(defense_criteria)
+    level_lines = "\n".join(
+        f"  {idx}. `{lvl}`: {QUESTION_LEVEL_DESCRIPTIONS.get(lvl, '')}"
+        for idx, lvl in enumerate(allowed_levels, start=1)
+    )
+    coverage_rule = (
+        " (mỗi cấp độ trong danh sách trên phải xuất hiện ít nhất 1 lần)"
+        if questions_per_author >= len(allowed_levels)
+        else ""
+    )
+    return (
+        "Bạn là Giảng viên / Tech Lead phản biện đồ án phần mềm.\n"
+        "Nhiệm vụ của bạn là tạo bộ câu hỏi phản biện chuyên sâu bằng TIẾNG VIỆT dựa trên các commit tiêu biểu của thành viên để kiểm tra mức độ làm chủ mã nguồn thực sự.\n\n"
+        "YÊU CẦU CẤU TRÚC ĐẦU RA:\n"
+        f"- Sinh ĐÚNG {questions_per_author} câu hỏi phản biện, CHỈ sử dụng các cấp độ sau{coverage_rule}:\n"
+        f"{level_lines}\n"
+        "- Mỗi câu hỏi BẮT BUỘC phải neo vào dữ liệu thật từ danh sách commit được cung cấp:\n"
+        "  - `commit_sha`: phải trùng KHỚP CHÍNH XÁC mã SHA đầy đủ của một commit trong danh sách đầu vào.\n"
+        "  - `file_reference`: phải trùng KHỚP CHÍNH XÁC đường dẫn một tệp nằm trong `valid_files` của commit đó.\n"
+        "  - `symbol_reference`: tên một hàm, lớp hoặc ký hiệu THẬT xuất hiện trong đoạn diff của tệp/commit đó.\n"
+        "  - `expected_answer_points`: cung cấp 2 đến 3 ý trả lời cốt lõi rõ ràng bằng tiếng Việt.\n"
+        "- Tuyệt đối KHÔNG bịa đặt tên tệp, mã commit hay tên hàm không có trong diff."
+    )
 
 
 def build_repo_slug(owner: str, repo: str) -> str:
@@ -388,11 +470,14 @@ class CommitAnalyzerAgents:
         chunk_text: str,
         chunk_index: int,
         total_chunks: int,
+        evaluation_criteria: Optional[EvaluationCriteria] = None,
     ) -> str:
         """Bước Map: Gọi Gemini tóm tắt ngắn một chunk diff trong commit quá dài."""
+        custom_section = _format_custom_rubric_section(evaluation_criteria)
         prompt = (
             f"Commit SHA: {cleaned_commit.sha}\n"
-            f"Thông điệp commit: {cleaned_commit.message}\n"
+            f"Thông điệp commit: {cleaned_commit.message}"
+            f"{custom_section}\n\n"
             f"Phần {chunk_index}/{total_chunks} của diff:\n\n{chunk_text}"
         )
         config = types.GenerateContentConfig(
@@ -409,6 +494,7 @@ class CommitAnalyzerAgents:
         cleaned_commit: CleanedCommit,
         diff_or_summaries: str,
         is_map_reduce: bool,
+        evaluation_criteria: Optional[EvaluationCriteria] = None,
     ) -> str:
         """Tạo prompt đầu vào cho Agent 1 chấm điểm commit."""
         content_label = (
@@ -422,6 +508,7 @@ class CommitAnalyzerAgents:
             if cleaned_commit.truncated_patch_files
             else ""
         )
+        custom_section = _format_custom_rubric_section(evaluation_criteria)
 
         return (
             f"Hãy đánh giá commit sau và trả về đúng JSON theo schema CommitEvaluation:\n"
@@ -431,7 +518,8 @@ class CommitAnalyzerAgents:
             f"- Tổng dòng thêm/xóa (toàn commit): +{cleaned_commit.total_additions} / -{cleaned_commit.total_deletions}\n"
             f"- Các tệp hợp lệ: {files_list}{truncated_note}\n\n"
             f"Lưu ý: Nếu đoạn diff ngắn hoặc thiếu ngữ cảnh hàm/lớp để đánh giá chính xác, "
-            f"hãy chủ động gọi `read_file_context(file_path)` (tối đa {MAX_TOOL_CALLS_PER_COMMIT} lần) trước khi xuất JSON cuối.\n\n"
+            f"hãy chủ động gọi `read_file_context(file_path)` (tối đa {MAX_TOOL_CALLS_PER_COMMIT} lần) trước khi xuất JSON cuối."
+            f"{custom_section}\n\n"
             f"=== {content_label} ===\n{diff_or_summaries}"
         )
 
@@ -571,6 +659,7 @@ class CommitAnalyzerAgents:
         owner: Optional[str] = None,
         repo: Optional[str] = None,
         file_reader: Optional[Callable[[str, str, str, str], str]] = None,
+        evaluation_criteria: Optional[EvaluationCriteria] = None,
     ) -> CommitEvaluation:
         """Đánh giá một `CleanedCommit` qua 3 nhánh (Rỗng / Trực tiếp / Map-Reduce)."""
         # Nhánh 1 (Rỗng): Trả về ngay 0-token không gọi AI
@@ -591,6 +680,7 @@ class CommitAnalyzerAgents:
                     chunk_text=chunk_text,
                     chunk_index=idx,
                     total_chunks=len(chunks),
+                    evaluation_criteria=evaluation_criteria,
                 )
                 chunk_summaries.append(f"[Nhóm tệp {idx}/{len(chunks)}]\n{summary}")
 
@@ -599,6 +689,7 @@ class CommitAnalyzerAgents:
                 cleaned_commit=cleaned_commit,
                 diff_or_summaries=combined_summaries,
                 is_map_reduce=True,
+                evaluation_criteria=evaluation_criteria,
             )
             return self._run_scoring_agent_loop(
                 cleaned_commit=cleaned_commit,
@@ -613,6 +704,7 @@ class CommitAnalyzerAgents:
             cleaned_commit=cleaned_commit,
             diff_or_summaries=cleaned_commit.filtered_diff,
             is_map_reduce=False,
+            evaluation_criteria=evaluation_criteria,
         )
         return self._run_scoring_agent_loop(
             cleaned_commit=cleaned_commit,
@@ -630,9 +722,11 @@ class CommitAnalyzerAgents:
         repo: Optional[str] = None,
         use_cache: bool = True,
         file_reader: Optional[Callable[[str, str, str, str], str]] = None,
+        evaluation_criteria: Optional[EvaluationCriteria] = None,
     ) -> list[CommitEvaluation]:
         """
-        Đánh giá hàng loạt commit với cơ chế Checkpoint/Cache theo từng `commit_sha`.
+        Đánh giá hàng loạt commit với cơ chế Checkpoint/Cache theo từng `commit_sha`
+        (kèm hậu tố hash khi có `custom_rubric`).
         Tệp cache: `outputs/cache/{repo_slug}_cache.json`.
         """
         if (not owner or not repo) and repo_url:
@@ -646,9 +740,14 @@ class CommitAnalyzerAgents:
 
         evaluations: list[CommitEvaluation] = []
         for commit in tqdm(cleaned_commits, desc="Agent 1 đang chấm điểm commit", unit="commit"):
-            if use_cache and commit.sha in cache_data:
+            cache_key = build_eval_cache_key(
+                commit_sha=commit.sha,
+                model=self.model,
+                evaluation_criteria=evaluation_criteria,
+            )
+            if use_cache and cache_key in cache_data:
                 try:
-                    cached_eval = CommitEvaluation.model_validate(cache_data[commit.sha])
+                    cached_eval = CommitEvaluation.model_validate(cache_data[cache_key])
                     evaluations.append(cached_eval)
                     continue
                 except ValidationError:
@@ -659,17 +758,23 @@ class CommitAnalyzerAgents:
                 owner=owner,
                 repo=repo,
                 file_reader=file_reader,
+                evaluation_criteria=evaluation_criteria,
             )
             evaluations.append(evaluation)
 
             if use_cache and cache_path is not None:
-                cache_data[commit.sha] = evaluation.model_dump()
+                cache_data[cache_key] = evaluation.model_dump()
                 save_commit_cache(cache_path, cache_data)
 
         return evaluations
 
-    def _build_defense_prompt(self, author: str, top_commits: Sequence[Any]) -> str:
-        """Tạo prompt chứa thông tin Top-3 commit và filtered_diff để Agent 2 đặt câu hỏi."""
+    def _build_defense_prompt(
+        self,
+        author: str,
+        top_commits: Sequence[Any],
+        defense_criteria: Optional[DefenseCriteria] = None,
+    ) -> str:
+        """Tạo prompt chứa thông tin Top commit và filtered_diff để Agent 2 đặt câu hỏi."""
         blocks: list[str] = []
         for idx, item in enumerate(top_commits, start=1):
             sha, valid_files, filtered_diff = _extract_commit_view(item)
@@ -687,28 +792,86 @@ class CommitAnalyzerAgents:
             )
 
         joined_commits = "\n\n".join(blocks)
+        questions_per_author, allowed_levels, focus_paths, focus_topic = _resolve_defense_spec(
+            defense_criteria
+        )
+        levels_str = ", ".join(f"`{lvl}`" for lvl in allowed_levels)
+        coverage_note = (
+            " (mỗi cấp độ xuất hiện ít nhất 1 lần)"
+            if defense_criteria is not None and questions_per_author >= len(allowed_levels)
+            else ""
+        )
+
+        focus_section = ""
+        if focus_paths or focus_topic:
+            focus_lines = ["\n\n=== YÊU CẦU TRỌNG TÂM CỦA GIẢNG VIÊN ==="]
+            if focus_paths:
+                focus_lines.append(
+                    f"- Ưu tiên đặt câu hỏi xoáy vào các đường dẫn/tệp liên quan tới: {focus_paths}"
+                )
+            if focus_topic:
+                focus_lines.append(f"- Trọng tâm nội dung cần kiểm tra: {focus_topic}")
+            focus_lines.append(
+                "- Lưu ý: Câu hỏi phải bám sát trọng tâm trên nhưng mọi `commit_sha`, `file_reference` "
+                "và `symbol_reference` vẫn bắt buộc phải có thật trong diff dưới đây."
+            )
+            focus_section = "\n".join(focus_lines)
+
+        if defense_criteria is None:
+            question_rule = (
+                "Bắt buộc tạo ĐÚNG 3 câu hỏi bằng tiếng Việt ở 3 cấp độ: "
+                "`Hieu_Logic`, `Ly_Do_Thiet_Ke`, `Tinh_Huong_Loi`, kèm 2–3 ý trong `expected_answer_points`."
+            )
+        else:
+            question_rule = (
+                f"Bắt buộc tạo ĐÚNG {questions_per_author} câu hỏi bằng tiếng Việt, "
+                f"CHỈ sử dụng các cấp độ: {levels_str}{coverage_note}, "
+                f"kèm 2–3 ý trong `expected_answer_points`."
+            )
+
         return (
             f"Hãy sinh bộ câu hỏi phản biện cho thành viên '{author}' dựa trên các commit tiêu biểu sau.\n"
-            f"Bắt buộc tạo ĐÚNG 3 câu hỏi bằng tiếng Việt ở 3 cấp độ: "
-            f"`Hieu_Logic`, `Ly_Do_Thiet_Ke`, `Tinh_Huong_Loi`, kèm 2–3 ý trong `expected_answer_points`.\n"
-            f"Trường `author` phải là '{author}'.\n\n"
+            f"{question_rule}\n"
+            f"Trường `author` phải là '{author}'."
+            f"{focus_section}\n\n"
             f"{joined_commits}"
         )
 
-    def _check_defense_completeness(self, qset: DefenseQuestionSet) -> list[str]:
-        """Kiểm tra bộ câu hỏi có đủ 3 cấp độ và gợi ý đáp án hay không."""
+    def _check_defense_completeness(
+        self,
+        qset: DefenseQuestionSet,
+        defense_criteria: Optional[DefenseCriteria] = None,
+    ) -> list[str]:
+        """Kiểm tra bộ câu hỏi có đúng số lượng, cấp độ cho phép và gợi ý đáp án hay không."""
+        expected_count, allowed_levels, _, _ = _resolve_defense_spec(defense_criteria)
+        allowed_set = set(allowed_levels)
+
         issues: list[str] = []
-        if len(qset.defense_questions) != 3:
+        if len(qset.defense_questions) != expected_count:
             issues.append(
-                f"Cần sinh đúng 3 câu hỏi (hiện có {len(qset.defense_questions)} câu)."
+                f"Cần sinh đúng {expected_count} câu hỏi (hiện có {len(qset.defense_questions)} câu)."
             )
-        expected_levels = {"Hieu_Logic", "Ly_Do_Thiet_Ke", "Tinh_Huong_Loi"}
+
+        disallowed = sorted(
+            {
+                q.question_level
+                for q in qset.defense_questions
+                if q.question_level not in allowed_set
+            }
+        )
+        if disallowed:
+            issues.append(
+                f"Có câu hỏi dùng cấp độ ngoài danh sách cho phép {allowed_levels}: {disallowed}."
+            )
+
         actual_levels = {q.question_level for q in qset.defense_questions}
-        missing = expected_levels - actual_levels
-        if missing:
-            issues.append(
-                f"Thiếu cấp độ câu hỏi bắt buộc: {sorted(missing)}."
-            )
+        if expected_count >= len(allowed_levels):
+            missing = allowed_set - actual_levels
+            if missing:
+                issues.append(
+                    f"Thiếu cấp độ câu hỏi bắt buộc: {sorted(missing)}."
+                )
+
         for idx, q in enumerate(qset.defense_questions, start=1):
             if len(q.expected_answer_points) < 2:
                 issues.append(
@@ -720,9 +883,10 @@ class CommitAnalyzerAgents:
         self,
         author: str,
         top_commits: Sequence[Any],
+        defense_criteria: Optional[DefenseCriteria] = None,
     ) -> DefenseQuestionSet:
         """
-        Agent 2: Sinh đúng 3 câu hỏi phản biện (Hieu_Logic, Ly_Do_Thiet_Ke, Tinh_Huong_Loi)
+        Agent 2: Sinh câu hỏi phản biện theo cấu hình (mặc định 3 câu: Hieu_Logic, Ly_Do_Thiet_Ke, Tinh_Huong_Loi)
         kèm Vòng tự kiểm tra (Self-Check Loop, tối đa 2 vòng sửa) chống bịa tên file/SHA/symbol.
         """
         if not top_commits:
@@ -732,12 +896,17 @@ class CommitAnalyzerAgents:
                 verification_retries=0,
             )
 
-        prompt = self._build_defense_prompt(author, top_commits)
+        expected_count, allowed_levels, _, _ = _resolve_defense_spec(defense_criteria)
+        prompt = self._build_defense_prompt(
+            author,
+            top_commits,
+            defense_criteria=defense_criteria,
+        )
         contents: list[types.Content] = [
             types.Content(role="user", parts=[types.Part.from_text(text=prompt)])
         ]
         config = types.GenerateContentConfig(
-            system_instruction=DEFENSE_SYSTEM_INSTRUCTION,
+            system_instruction=_build_defense_system_instruction(defense_criteria),
             temperature=0.2,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             response_mime_type="application/json",
@@ -756,7 +925,10 @@ class CommitAnalyzerAgents:
 
         while verification_retries < MAX_VERIFICATION_RETRIES:
             ref_errors = verify_defense_questions(qset, top_commits)
-            completeness_errors = self._check_defense_completeness(qset)
+            completeness_errors = self._check_defense_completeness(
+                qset,
+                defense_criteria=defense_criteria,
+            )
             all_errors = ref_errors + completeness_errors
             if not all_errors:
                 break
@@ -775,13 +947,14 @@ class CommitAnalyzerAgents:
                     parts=[types.Part.from_text(text=qset.model_dump_json())],
                 )
             )
+            levels_desc = ", ".join(allowed_levels)
             correction_prompt = (
                 "Vòng tự kiểm tra phát hiện bộ câu hỏi vừa sinh có lỗi không khớp mã nguồn thật:\n"
                 + "\n".join(f"- {err}" for err in all_errors)
                 + f"\n\nDanh sách commit và tệp hợp lệ bắt buộc phải dùng:\n"
                 + json.dumps(valid_manifest, ensure_ascii=False, indent=2)
-                + "\n\nHãy sửa lại toàn bộ câu hỏi sai để commit_sha, file_reference và symbol_reference "
-                "khớp 100% với diff thật, đảm bảo đủ 3 mức (Hieu_Logic, Ly_Do_Thiet_Ke, Tinh_Huong_Loi)."
+                + f"\n\nHãy sửa lại toàn bộ câu hỏi sai để commit_sha, file_reference và symbol_reference "
+                f"khớp 100% với diff thật, đảm bảo sinh đúng {expected_count} câu hỏi thuộc các mức ({levels_desc})."
             )
             contents.append(
                 types.Content(role="user", parts=[types.Part.from_text(text=correction_prompt)])
@@ -846,6 +1019,7 @@ def evaluate_commits(
     repo_url: Optional[str] = None,
     use_cache: bool = True,
     model: str = DEFAULT_MODEL,
+    evaluation_criteria: Optional[EvaluationCriteria] = None,
 ) -> list[CommitEvaluation]:
     """Hàm tiện ích gọi Agent 1 đánh giá danh sách commit."""
     agents = CommitAnalyzerAgents(model=model)
@@ -853,6 +1027,7 @@ def evaluate_commits(
         cleaned_commits=cleaned_commits,
         repo_url=repo_url,
         use_cache=use_cache,
+        evaluation_criteria=evaluation_criteria,
     )
 
 
@@ -860,7 +1035,12 @@ def generate_defense_questions(
     author: str,
     top_commits: Sequence[Any],
     model: str = DEFAULT_MODEL,
+    defense_criteria: Optional[DefenseCriteria] = None,
 ) -> DefenseQuestionSet:
     """Hàm tiện ích gọi Agent 2 sinh bộ câu hỏi phản biện cho một thành viên."""
     agents = CommitAnalyzerAgents(model=model)
-    return agents.generate_defense_questions(author=author, top_commits=top_commits)
+    return agents.generate_defense_questions(
+        author=author,
+        top_commits=top_commits,
+        defense_criteria=defense_criteria,
+    )

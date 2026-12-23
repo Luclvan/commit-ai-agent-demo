@@ -4,3 +4,6 @@ google-genai
 python-dotenv
 pyyaml
 tqdm
+streamlit
+plotly
+pandas

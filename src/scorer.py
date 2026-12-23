@@ -1,5 +1,6 @@
 """Tầng 4a (Scorer): Tính CommitScore, tổng hợp đóng góp thành viên và phát hiện commit ngoại lai."""
 
+import math
 from pathlib import Path
 import statistics
 from typing import Optional, Sequence, Union
@@ -7,7 +8,14 @@ from typing import Optional, Sequence, Union
 from pydantic import BaseModel, Field
 
 from src.extractor import load_config
-from src.models import CleanedCommit, CommitEvaluation
+from src.models import (
+    CleanedCommit,
+    CommitEvaluation,
+    DEFAULT_DEFENSE_CATEGORIES,
+    DEFAULT_SCORE_WEIGHTS,
+    DefenseCriteria,
+    EvaluationCriteria,
+)
 
 DEFAULT_W_TYPE: dict[str, float] = {
     "feat": 1.2,
@@ -17,7 +25,7 @@ DEFAULT_W_TYPE: dict[str, float] = {
     "docs_chore": 0.4,
 }
 DEFAULT_TOP_K_COMMITS = 3
-ELIGIBLE_DEFENSE_CATEGORIES = ("feat", "fix", "refactor")
+ELIGIBLE_DEFENSE_CATEGORIES = DEFAULT_DEFENSE_CATEGORIES
 
 
 class ScoredCommit(BaseModel):
@@ -28,6 +36,10 @@ class ScoredCommit(BaseModel):
     weight: float = Field(..., description="Trọng số W_type tương ứng với category")
     commit_score: float = Field(..., description="Điểm CommitScore_i theo công thức chuẩn")
     loc: int = Field(..., ge=0, description="Tổng LOC của commit (total_additions + total_deletions)")
+    included_in_scoring: bool = Field(
+        default=True,
+        description="True nếu category của commit nằm trong allowed_categories được tính điểm",
+    )
 
 
 class AuthorContribution(BaseModel):
@@ -103,52 +115,122 @@ def resolve_w_type(
     return merged
 
 
+def normalize_score_weights(
+    score_weights: Optional[dict[str, float]] = None,
+) -> dict[str, float]:
+    """Chuẩn hóa bộ trọng số 3 tiêu chí kỹ thuật về tổng bằng 1.0."""
+    if not score_weights:
+        return dict(DEFAULT_SCORE_WEIGHTS)
+
+    cleaned: dict[str, float] = {}
+    for key in DEFAULT_SCORE_WEIGHTS:
+        if key in score_weights:
+            val = float(score_weights[key])
+            cleaned[key] = val if (math.isfinite(val) and val > 0.0) else 0.0
+
+    if not cleaned:
+        return dict(DEFAULT_SCORE_WEIGHTS)
+
+    normalized = {key: cleaned.get(key, 0.0) for key in DEFAULT_SCORE_WEIGHTS}
+    total = sum(normalized.values())
+    if total <= 0.0:
+        return dict(DEFAULT_SCORE_WEIGHTS)
+
+    return {key: val / total for key, val in normalized.items()}
+
+
 def compute_commit_score(
     evaluation: CommitEvaluation,
     w_type_map: Optional[dict[str, float]] = None,
+    score_weights: Optional[dict[str, float]] = None,
+    allowed_categories: Optional[Sequence[str]] = None,
 ) -> tuple[float, float]:
     """
     Tính điểm CommitScore_i theo công thức:
-    CommitScore_i = W_type * (0.40 * C_tech + 0.35 * I_arch + 0.25 * Q_code)
+    CommitScore_i = W_type * (w_tech * C_tech + w_arch * I_arch + w_qual * Q_code)
 
-    Trả về tuple `(weight, commit_score)`.
+    Nếu `allowed_categories` được truyền vào và `evaluation.category` không thuộc danh sách,
+    trả về `(0.0, 0.0)`.
     """
+    if allowed_categories is not None and evaluation.category not in allowed_categories:
+        return 0.0, 0.0
+
     weights = w_type_map or DEFAULT_W_TYPE
     weight = float(weights.get(evaluation.category, DEFAULT_W_TYPE["docs_chore"]))
+    norm_scores = normalize_score_weights(score_weights)
     raw_weighted = (
-        0.40 * evaluation.scores.technical_complexity
-        + 0.35 * evaluation.scores.architectural_impact
-        + 0.25 * evaluation.scores.code_quality
+        norm_scores["technical_complexity"] * evaluation.scores.technical_complexity
+        + norm_scores["architectural_impact"] * evaluation.scores.architectural_impact
+        + norm_scores["code_quality"] * evaluation.scores.code_quality
     )
     commit_score = round(weight * raw_weighted, 4)
     return weight, commit_score
+
+
+def _matches_focus_paths(scored_commit: ScoredCommit, focus_patterns: Sequence[str]) -> bool:
+    """Kiểm tra commit có ít nhất một tệp trong `valid_files` khớp với `focus_patterns` hay không."""
+    if not focus_patterns:
+        return False
+    for file_path in scored_commit.commit.valid_files:
+        norm_file = file_path.replace("\\", "/").lower()
+        if any(pattern in norm_file for pattern in focus_patterns):
+            return True
+    return False
 
 
 def select_top_commits_for_defense(
     scored_commits: Sequence[ScoredCommit],
     author: str,
     top_k: int = DEFAULT_TOP_K_COMMITS,
+    defense_criteria: Optional[DefenseCriteria] = None,
 ) -> list[ScoredCommit]:
     """
-    Chọn tối đa Top-K commit của thành viên thỏa điều kiện:
-    - Thuộc nhóm ['feat', 'fix', 'refactor']
-    - `technical_complexity >= 3`
-    - Không rỗng sau khi lọc
-    - Sắp xếp theo `CommitScore` giảm dần.
+    Chọn tối đa Top-K commit của thành viên để sinh câu hỏi phản biện:
+    - Lọc theo `target_categories` (mặc định `['feat', 'fix', 'refactor']`).
+    - Mặc định lọc `technical_complexity >= 3`; nếu có `defense_criteria` và danh sách bị rỗng,
+      fallback sang các commit hợp lệ (`not is_empty_after_filter`) thuộc `target_categories`.
+    - Nếu `focus_paths` không rỗng, ưu tiên xếp trước các commit có tệp khớp substring (không phân biệt hoa thường).
+    - Sắp xếp giảm dần theo `CommitScore`.
     """
     if top_k <= 0:
         return []
 
-    eligible = [
+    if defense_criteria is None:
+        target_categories = set(ELIGIBLE_DEFENSE_CATEGORIES)
+    else:
+        target_categories = set(defense_criteria.target_categories)
+
+    if not target_categories:
+        return []
+
+    base_pool = [
         sc
         for sc in scored_commits
         if sc.commit.author_normalized == author
         and not sc.commit.is_empty_after_filter
-        and sc.evaluation.category in ELIGIBLE_DEFENSE_CATEGORIES
-        and sc.evaluation.scores.technical_complexity >= 3
+        and sc.evaluation.category in target_categories
     ]
+    if not base_pool:
+        return []
+
+    eligible = [
+        sc for sc in base_pool if sc.evaluation.scores.technical_complexity >= 3
+    ]
+    if not eligible and defense_criteria is not None:
+        eligible = base_pool
+
+    focus_patterns = (
+        [
+            p.replace("\\", "/").strip().lower()
+            for p in defense_criteria.focus_paths
+            if p and p.strip()
+        ]
+        if defense_criteria is not None
+        else []
+    )
     eligible.sort(
         key=lambda sc: (
+            1 if _matches_focus_paths(sc, focus_patterns) else 0,
             sc.commit_score,
             sc.evaluation.scores.technical_complexity,
             sc.commit.date,
@@ -267,6 +349,7 @@ def score_and_aggregate(
     evaluations: Sequence[CommitEvaluation],
     config_path: Optional[Union[str, Path]] = None,
     w_type: Optional[dict[str, float]] = None,
+    evaluation_criteria: Optional[EvaluationCriteria] = None,
 ) -> ScoringResult:
     """
     Tính CommitScore cho từng commit, tổng hợp TotalScore_u / % điểm AI / % Commit / % LOC
@@ -277,7 +360,17 @@ def score_and_aggregate(
             f"Số lượng cleaned_commits ({len(cleaned_commits)}) phải khớp với evaluations ({len(evaluations)})."
         )
 
-    w_type_map = resolve_w_type(config_path=config_path, w_type=w_type)
+    effective_w_type = (
+        w_type
+        if w_type is not None
+        else (evaluation_criteria.w_type if evaluation_criteria is not None else None)
+    )
+    w_type_map = resolve_w_type(config_path=config_path, w_type=effective_w_type)
+    score_weights = evaluation_criteria.score_weights if evaluation_criteria is not None else None
+    allowed_categories = (
+        evaluation_criteria.allowed_categories if evaluation_criteria is not None else None
+    )
+    allowed_set = set(allowed_categories) if allowed_categories is not None else None
 
     scored_commits: list[ScoredCommit] = []
     author_buckets: dict[str, dict[str, object]] = {}
@@ -286,7 +379,13 @@ def score_and_aggregate(
     total_tool_calls = 0
 
     for commit, evaluation in zip(cleaned_commits, evaluations):
-        weight, commit_score = compute_commit_score(evaluation, w_type_map=w_type_map)
+        included_in_scoring = True if allowed_set is None else (evaluation.category in allowed_set)
+        weight, commit_score = compute_commit_score(
+            evaluation,
+            w_type_map=w_type_map,
+            score_weights=score_weights,
+            allowed_categories=allowed_categories,
+        )
         loc = commit.total_additions + commit.total_deletions
 
         scored_commits.append(
@@ -296,6 +395,7 @@ def score_and_aggregate(
                 weight=weight,
                 commit_score=commit_score,
                 loc=loc,
+                included_in_scoring=included_in_scoring,
             )
         )
 

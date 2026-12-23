@@ -3,6 +3,28 @@
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
+CommitCategory = Literal["feat", "fix", "refactor", "test", "docs_chore"]
+QuestionLevel = Literal["Hieu_Logic", "Ly_Do_Thiet_Ke", "Tinh_Huong_Loi"]
+
+ALL_COMMIT_CATEGORIES: tuple[CommitCategory, ...] = (
+    "feat",
+    "fix",
+    "refactor",
+    "test",
+    "docs_chore",
+)
+DEFAULT_DEFENSE_CATEGORIES: tuple[CommitCategory, ...] = ("feat", "fix", "refactor")
+ALL_QUESTION_LEVELS: tuple[QuestionLevel, ...] = (
+    "Hieu_Logic",
+    "Ly_Do_Thiet_Ke",
+    "Tinh_Huong_Loi",
+)
+DEFAULT_SCORE_WEIGHTS: dict[str, float] = {
+    "technical_complexity": 0.40,
+    "architectural_impact": 0.35,
+    "code_quality": 0.25,
+}
+
 
 class FileChange(BaseModel):
     """Thông tin thay đổi của một tệp trong commit."""
@@ -96,7 +118,7 @@ class CommitScores(BaseModel):
 class CommitEvaluation(BaseModel):
     """Kết quả phân loại và chấm điểm commit do AI Agent thực hiện."""
 
-    category: Literal["feat", "fix", "refactor", "test", "docs_chore"] = Field(
+    category: CommitCategory = Field(
         ...,
         description="Nhóm phân loại chính của commit",
     )
@@ -123,7 +145,7 @@ class CommitEvaluation(BaseModel):
 class DefenseQuestion(BaseModel):
     """Một câu hỏi phản biện mã nguồn gắn với commit, tệp và ký hiệu cụ thể."""
 
-    question_level: Literal["Hieu_Logic", "Ly_Do_Thiet_Ke", "Tinh_Huong_Loi"] = Field(
+    question_level: QuestionLevel = Field(
         ...,
         description="Cấp độ câu hỏi: Hiểu logic, Lý do thiết kế hoặc Tình huống lỗi",
     )
@@ -149,4 +171,52 @@ class DefenseQuestionSet(BaseModel):
         default=0,
         ge=0,
         description="Số lần Agent kiểm chứng yêu cầu sinh lại câu hỏi chưa đạt chuẩn",
+    )
+
+
+class EvaluationCriteria(BaseModel):
+    """Tiêu chí đánh giá đóng góp do giảng viên tùy chỉnh."""
+
+    allowed_categories: list[CommitCategory] = Field(
+        default_factory=lambda: list(ALL_COMMIT_CATEGORIES),
+        description="Các nhóm commit được phép tính vào tổng điểm đóng góp",
+    )
+    w_type: Optional[dict[str, float]] = Field(
+        default=None,
+        description="Bảng trọng số W_type tùy chỉnh theo loại commit (None nếu lấy từ config.yaml/mặc định)",
+    )
+    score_weights: dict[str, float] = Field(
+        default_factory=lambda: dict(DEFAULT_SCORE_WEIGHTS),
+        description="Trọng số 3 tiêu chí kỹ thuật (tự động chuẩn hóa về tổng 1.0 khi tính điểm)",
+    )
+    custom_rubric: str = Field(
+        default="",
+        description="Tiêu chí đánh giá bổ sung của giảng viên đưa vào prompt chấm điểm",
+    )
+
+
+class DefenseCriteria(BaseModel):
+    """Tiêu chí đặt câu hỏi phản biện do giảng viên tùy chỉnh."""
+
+    question_levels: list[QuestionLevel] = Field(
+        default_factory=lambda: list(ALL_QUESTION_LEVELS),
+        description="Các cấp độ câu hỏi phản biện được phép sinh",
+    )
+    questions_per_author: int = Field(
+        default=3,
+        ge=1,
+        le=5,
+        description="Số lượng câu hỏi phản biện cần sinh cho mỗi thành viên (1-5)",
+    )
+    target_categories: list[CommitCategory] = Field(
+        default_factory=lambda: list(DEFAULT_DEFENSE_CATEGORIES),
+        description="Các nhóm commit mục tiêu để chọn commit tiêu biểu đặt câu hỏi",
+    )
+    focus_paths: list[str] = Field(
+        default_factory=list,
+        description="Danh sách từ khóa đường dẫn/thư mục/tệp ưu tiên đặt câu hỏi",
+    )
+    focus_topic: str = Field(
+        default="",
+        description="Trọng tâm đặt câu hỏi do giảng viên nhập",
     )
